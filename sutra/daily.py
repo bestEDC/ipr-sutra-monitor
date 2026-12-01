@@ -101,7 +101,28 @@ def short_date(mmddyyyy):
     return f"{MONTHS[d.month - 1][:3]} {d.day}"
 
 
+# "1er Informe Comisión rendido con enmiendas", "- Informe Comisión rendido sin enmiendas",
+# "1er Informe Conjunto Comisiones rendido con enmiendas", "1er Informe de Comité de Conferencia rendido"
+REPORT_EVENT = re.compile(r"^(?:(\d+)\s*[a-zº.]*|-)?\s*Informe\s+(?:de\s+)?(Conjunto\s+Comisiones|Comit[eé] de Conferencia|Comisi[oó]n(?:es)?)"
+                          r"\s+rendido(?:\s+(con|sin)\s+enmiendas)?$", re.I)
+ORDINALS = {"1": "first ", "2": "second ", "3": "third ", "4": "fourth "}
+
+
+def report_event_en(name):
+    m = REPORT_EVENT.match(name)
+    if not m:
+        return None
+    nth, body, amend = m.groups()
+    kind = ("joint committee report" if body.lower().startswith("conjunto")
+            else "conference committee report" if body.lower().startswith("comit") else "committee report")
+    tail = {"con": " filed with amendments", "sin": " filed without amendments"}.get((amend or "").lower(), " filed")
+    return ORDINALS.get(nth or "", "") + kind + tail
+
+
 def event_en(name):
+    report = report_event_en(name.strip())
+    if report:
+        return report
     for pat, en in EVENTS_EN:
         if re.search(pat, name.strip(), re.I):
             return en
@@ -207,11 +228,17 @@ def init_state(path, start_id, first_day):
 # ---------------------------------------------------------------- SUTRA access
 
 def get_measure(mid):
-    try:
-        return scan.parse_measure(mid, scan.fetch(f"{scan.BASE}/medidas/{mid}"))
-    except Exception as exc:  # network errors are retried by the next day's re-scan window
-        log(f"  fetch error {mid}: {exc}")
-        return "error"
+    """Parsed measure, None when SUTRA has no such page, or "error". SUTRA times out now and then:
+    three attempts, because a tracked page that fails is a day's movement reported a day late."""
+    for attempt in (1, 2, 3):
+        try:
+            return scan.parse_measure(mid, scan.fetch(f"{scan.BASE}/medidas/{mid}"))
+        except Exception as exc:  # what still fails is retried by the next day's re-scan window
+            err = exc
+            if attempt < 3:
+                time.sleep(2 * attempt)
+    log(f"  fetch error {mid}: {err}")
+    return "error"
 
 
 def scan_new(state, workers=6):
@@ -588,7 +615,9 @@ def movement_item(mv):
     never sent as new, so their date line has no 'first sent' part."""
     t, m = mv["t"], mv["m"]
     links = [("View on SUTRA", m["url"])]
-    doc = (mv["new_docs"] or m["documentos"] or [None])[-1]
+    # Newest new document; with none new, the bill as filed (the first one), which is what the
+    # "Read the bill" label promises. The last one on the page can be an unrelated report.
+    doc = mv["new_docs"][-1] if mv["new_docs"] else (m["documentos"] or [None])[0]
     if doc:
         links.append((doc_label(doc, original=not mv["new_docs"]), doc))
     date_line = f"Filed {long_date(date.fromisoformat(t['filed']))}"

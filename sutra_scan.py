@@ -83,7 +83,10 @@ def parse_measure(mid, raw):
         u = BASE + d.replace(" ", "%20")
         if u not in docs:
             docs.append(u)
-    events = re.findall(r"\| ([A-ZÁÉÍÓÚ][^|]{2,80}?) \| Fecha: \| ([\d/]+)", txt)
+    # Any name before "| Fecha: |" is an event. The first character is not restricted: committee
+    # reports are named "1er Informe Comisión rendido con enmiendas" or "- Informe Comisión rendido
+    # sin enmiendas", and a letters-only start dropped every one of them until 2026-12-01.
+    events = re.findall(r"\| ([^|]{3,120}?) \| Fecha: \| ([\d/]+)", txt)
     return {
         "id": mid,
         "url": f"{BASE}/medidas/{mid}",
