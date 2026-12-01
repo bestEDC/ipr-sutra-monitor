@@ -11,7 +11,8 @@ whose <guid> is new. So writing a feed with a new guid IS the send; writing noth
 Exit status (the workflow acts on it):
   0  feed written: there is an alert to mail
   3  nothing to send today (no new matches, no movement): not a fault
-  5  past the publish cutoff: HubSpot already fetched today, state left untouched so tomorrow retries
+  4  the run for this mail date is already done (the workflow has a slot every hour)
+  5  outside the publish window (see sutra/window.py): state left untouched, the next window retries
   1  real failure
 """
 import argparse
@@ -30,7 +31,7 @@ from xml.etree import ElementTree as ET
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import sutra_scan as scan  # noqa: E402
-from sutra import claude_cli, email_template  # noqa: E402
+from sutra import claude_cli, email_template, window  # noqa: E402
 
 # A keyword in the bill TEXT only counts when it is one of these; the generic ones
 # ("desarrollo económico", "inversión", "incentivos") appear in passing in most bills.
@@ -46,9 +47,7 @@ FEED_URL = os.environ.get("FEED_URL", "https://bestedc.github.io/ipr-sutra-monit
 LOGO_URL = os.environ.get("LOGO_URL", "https://bestedc.github.io/ipr-sutra-monitor/assets/investpr-logo-horizontal-white.png")
 FEED_TITLE = "InvestPR Legislative Monitor"
 
-# HubSpot's RSS email fetches at 05:45 US/Eastern = 09:45 UTC (EDT) / 10:45 UTC (EST).
-# A feed written after this would never be mailed for today, so the run backs off instead.
-PUBLISH_CUTOFF_UTC = (9, 30)
+# The publish window (when a run may start and still be mailed) lives in sutra/window.py.
 # Summaries: when the Claude CLI fails, wait this long between attempts (seconds). If the CLI says
 # the subscription's usage limit lifts at a given time, the run waits for that instead, as long as
 # it still lands before the publish cutoff (minus SUMMARY_DEADLINE_MARGIN for the publish itself).
@@ -367,8 +366,7 @@ def summary_deadline(now, args):
     """When today's summaries must be done, or None when waiting makes no sense (replays, tests)."""
     if args.now or args.ignore_cutoff:
         return None
-    return now.replace(hour=PUBLISH_CUTOFF_UTC[0], minute=PUBLISH_CUTOFF_UTC[1], second=0,
-                       microsecond=0) - SUMMARY_DEADLINE_MARGIN
+    return window.cutoff(window.next_mail_date(now)) - SUMMARY_DEADLINE_MARGIN
 
 
 def repair_candidates(state, pages, cache_dir):
@@ -437,14 +435,27 @@ def build_feed(fragment, mail_date, built_at, title):
 
 def run(args):
     now = datetime.fromisoformat(args.now.replace("Z", "+00:00")) if args.now else datetime.now(timezone.utc)
-    mail_date = now.date()                      # the morning HubSpot mails this
+    mail_date = window.next_mail_date(now)      # the morning HubSpot mails this
     filed_day = mail_date - timedelta(days=1)   # "measures filed yesterday"
-    if not args.ignore_cutoff and (now.hour, now.minute) >= PUBLISH_CUTOFF_UTC:
-        log(f"TOO LATE: {now:%H:%M} UTC is past the {PUBLISH_CUTOFF_UTC[0]:02d}:{PUBLISH_CUTOFF_UTC[1]:02d} cutoff; "
-            "state untouched, tomorrow's run picks everything up")
+    closed = window.closed_reason(now)
+    if closed and not args.ignore_cutoff:
+        log(f"OUTSIDE WINDOW: {closed}; state untouched, the next window picks everything up")
+        return 5
+    if args.ignore_cutoff and not args.dry_run and not args.now and window.near_fetch(now):
+        log("OUTSIDE WINDOW: HubSpot is reading the feed about now; a forced publish could replace "
+            "the alert being mailed. Run again in an hour.")
         return 5
 
     state = load_state(args.state)
+    # One completed run per mail date. The workflow has a slot every hour because GitHub starts
+    # them hours late; the first inside the window does the work. A second publish for the same
+    # date would replace an alert HubSpot has not mailed yet, and its measures would be lost.
+    last = state.get("last_run") or {}
+    if last.get("mail_date") == mail_date.isoformat() and not args.dry_run and not args.now \
+            and (not args.ignore_cutoff or last.get("result") == "published"):
+        log(f"already ran for {mail_date.isoformat()} ({last.get('result')} at {last.get('at')}); nothing to do")
+        return 4
+    this_run = {"mail_date": mail_date.isoformat(), "at": now.isoformat(timespec="seconds")}
     cache = args.cache or tempfile.mkdtemp(prefix="sutra-docs-")
     os.makedirs(cache, exist_ok=True)
     today = mail_date.isoformat()
@@ -508,6 +519,7 @@ def run(args):
     if not matches and not featured and not (movement and SEND_MOVEMENT_ONLY):
         log("nothing to send today")
         if not args.dry_run:
+            state["last_run"] = {**this_run, "result": "quiet"}
             save_state(args.state, state)
         return 3
 
@@ -566,6 +578,7 @@ def run(args):
     floor = state["last_max_id"] - 2000
     state["seen"] = {k: v for k, v in state["seen"].items() if int(k) >= floor}
     if not args.dry_run:
+        state["last_run"] = {**this_run, "result": "published"}
         save_state(args.state, state)
     return 0
 
@@ -623,7 +636,8 @@ def main():
     ap.add_argument("--featured", default=str(FEATURED_FILE), help="list of featured measures (JSON)")
     ap.add_argument("--now", help="pretend the run happens at this UTC time (ISO 8601), for replays")
     ap.add_argument("--dry-run", action="store_true", help="write the feed but do not update state")
-    ap.add_argument("--ignore-cutoff", action="store_true")
+    ap.add_argument("--ignore-cutoff", action="store_true",
+                    help="run outside the publish window; the alert is mailed at HubSpot's next fetch")
     ap.add_argument("--init", action="store_true", help="create a fresh state from live SUTRA and exit")
     ap.add_argument("--start-id", type=int, default=162400, help="--init: scan upward from this ID")
     ap.add_argument("--first-day", help="--init: first filing date (YYYY-MM-DD) the alerts should cover")

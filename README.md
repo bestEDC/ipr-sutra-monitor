@@ -5,7 +5,8 @@ A daily email alert of new Puerto Rico bills and resolutions on [SUTRA](https://
 ## How it sends
 
 ```
-01:47 UTC  GitHub Actions  .github/workflows/daily-alert.yml
+hourly     GitHub Actions  .github/workflows/daily-alert.yml
+           (the first slot inside 01:00 UTC to 05:30 US/Eastern runs; the rest exit, see sutra/window.py)
              ├─ restore state/state.json from the `state` branch
              ├─ python -m sutra.daily   scan new IDs → keyword match → movement → Claude summaries → render
              ├─ scripts/publish_feed.sh  out/sutra.xml → gh-pages branch (GitHub Pages)
@@ -33,7 +34,7 @@ Matching ignores accents and capitalization. Keywords live in `sutra_scan.py` (`
 | Path | What |
 |---|---|
 | `sutra_scan.py` | SUTRA page parser, keyword patterns, document text extraction; also a CLI for month scans |
-| `sutra/daily.py` | the daily run (exit 0 = alert built, 3 = nothing to send, 5 = past cutoff, 1 = failure) |
+| `sutra/daily.py` | the daily run (exit 0 = alert built, 3 = nothing to send, 4 = already ran for this mail date, 5 = outside the publish window, 1 = failure) |
 | `sutra/email_template.py` | the approved email design (BrandMaster Option A); don't restyle here |
 | `sutra/claude_cli.py` | `claude -p` wrapper (subscription token, no API key) |
 | `build_report.py` | monthly Excel report from a scan file |

@@ -4,14 +4,16 @@
 # fetches it at 05:45 US/Eastern and mails the item if its <guid> is new. No matches means no
 # new guid, so HubSpot sends nothing.
 #
-# 01:47 UTC = 21:47 AST the evening before. GitHub's scheduler can start hours late (media
-# monitoring measured 4-12 h), and sutra.daily refuses to publish after 09:30 UTC, so a very
-# late run banks its findings for the next day instead of publishing an alert nobody gets.
+# A slot every hour. GitHub starts scheduled runs hours late (5 h in October 2026, 8-12+ h by late
+# November), so the single 01:47 UTC slot kept landing after the publish cutoff and no email went
+# out from 2026-11-19 on. Now the gate job lets the first slot that lands inside the publish
+# window (01:00 UTC to 05:30 US/Eastern, see sutra/window.py) do the work; every other slot exits
+# in seconds. A day whose window passes with no run opens a "Daily alert MISSED" issue.
 name: Daily alert
 
 on:
   schedule:
-    - cron: "47 1 * * *"
+    - cron: "47 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -19,18 +21,56 @@ on:
         type: boolean
         default: false
       ignore_cutoff:
-        description: "Run even after the 09:30 UTC publish cutoff (testing)"
+        description: "Run now, outside the publish window; the alert is mailed at HubSpot's next 05:45 ET fetch"
         type: boolean
         default: false
 
-concurrency:
-  group: daily-alert
-  cancel-in-progress: false
-
 jobs:
-  alert:
+  # Cheap check, nothing installed: is the window open and is today's run still to do?
+  gate:
     runs-on: ubuntu-latest
-    # Long enough to wait out a subscription usage limit that lifts before the 09:30 UTC cutoff.
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write     # missed-day alert
+    outputs:
+      go: ${{ steps.gate.outputs.go }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Is there a run to do now?
+        id: gate
+        run: |
+          git fetch -q origin state
+          git show origin/state:state.json > "$RUNNER_TEMP/state.json"
+          python3 -m sutra.window --state "$RUNNER_TEMP/state.json" \
+            ${{ github.event.inputs.ignore_cutoff == 'true' && '--force' || '' }} | tee -a "$GITHUB_OUTPUT"
+
+      # The window closed and no run completed for today: nothing was mailed. One issue per day.
+      - name: Report a missed day
+        if: steps.gate.outputs.missed != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          DAY: ${{ steps.gate.outputs.missed }}
+        run: |
+          title="Daily alert MISSED — $DAY"
+          echo "::warning::No run started inside the publish window for $DAY, so no email went out. Findings carry to the next alert."
+          n=$(gh issue list --repo "$REPO" --state all --search "\"$title\" in:title" --json title \
+                --jq "[.[] | select(.title == \"$title\")] | length")
+          if [ "$n" = "0" ]; then
+            gh issue create --repo "$REPO" --title "$title" \
+              --body "No scheduled run started inside the publish window for $DAY (GitHub started every slot too late), so HubSpot had nothing new to mail. Nothing is lost: the next run inside a window sends it. To send now for the next 05:45 ET fetch: Actions → Daily alert → Run workflow with ignore_cutoff."
+          fi
+
+  alert:
+    needs: gate
+    if: needs.gate.outputs.go == 'true'
+    runs-on: ubuntu-latest
+    concurrency:
+      group: daily-alert
+      cancel-in-progress: false
+    # Long enough to wait out a subscription usage limit that lifts before the publish cutoff.
     timeout-minutes: 350
     permissions:
       contents: write   # push refs/heads/state
@@ -97,7 +137,8 @@ jobs:
           case "$status" in
             0) echo "::notice::Alert built." ;;
             3) echo "::notice::No new matches or movement today; nothing to send." ;;
-            5) echo "::warning::Run started after the 09:30 UTC cutoff; findings carry to tomorrow." ;;
+            4) echo "::notice::The run for this mail date is already done." ;;
+            5) echo "::warning::Outside the publish window; findings carry to the next window." ;;
             *) exit "$status" ;;
           esac
           if grep -q '^SUMMARY DEGRADED' run.log; then
@@ -122,7 +163,7 @@ jobs:
           {
             echo "## Legislative alert: $(date -u +%F)"
             echo ''
-            grep -E '^(scan:|new on SUTRA|matches:|movement:|summaries:|SUMMARY DEGRADED|wrote |published|nothing to send|TOO LATE|RUN FAILED|SCAN FAILED)' run.log 2>/dev/null | sed 's/^/    /' || echo '    (no run.log)'
+            grep -E '^(scan:|new on SUTRA|matches:|movement:|summaries:|SUMMARY DEGRADED|wrote |published|nothing to send|already ran|OUTSIDE WINDOW|RUN FAILED|SCAN FAILED)' run.log 2>/dev/null | sed 's/^/    /' || echo '    (no run.log)'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload run artifacts
