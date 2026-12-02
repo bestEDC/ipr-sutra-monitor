@@ -1,0 +1,52 @@
+# The clock that starts the daily alert.
+#
+# GitHub's scheduler cannot be relied on for this repo. The single nightly cron started 5-12+ h
+# late through November 2026, and of the hourly slots added on 2026-12-01 exactly one fired in
+# the first 24 h, two hours after the publish window had closed. So the alert no longer waits for
+# a `schedule` event.
+#
+# Each run of this workflow waits 60 minutes in the `clock` environment (a wait timer: no runner
+# is used while it waits), then starts the next run of itself and a "Daily alert" run. The
+# alert's gate job decides whether there is work to do, exactly as it did for the cron slots.
+#
+# If the chain ever stops, any "Daily alert" run (a late cron slot or a manual one) starts it
+# again, and a day with no run inside the window still opens the "Daily alert MISSED" issue.
+# To start it by hand: Actions → Clock → Run workflow.
+name: Clock
+
+on:
+  workflow_dispatch:
+
+# One chain only: a second start queues behind the running one and replaces any other queued start.
+concurrency:
+  group: clock
+  cancel-in-progress: false
+
+jobs:
+  tick:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: clock          # wait timer: 60 minutes (repo Settings → Environments → clock)
+      deployment: false
+    permissions:
+      actions: write       # start workflow runs
+    steps:
+      - name: Start the next tick and the alert check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          start() {
+            for i in 1 2 3 4 5; do
+              gh workflow run "$1" --repo "$REPO" --ref main && return 0
+              echo "::warning::Could not start $1 (attempt $i of 5)."
+              sleep $((i * 20))
+            done
+            echo "::error::Could not start $1."
+            return 1
+          }
+          rc=0
+          start clock.yml || rc=1          # first, so the chain survives whatever happens next
+          start daily-alert.yml || rc=1
+          exit $rc

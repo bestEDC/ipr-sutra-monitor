@@ -5,7 +5,7 @@ A daily email alert of new Puerto Rico bills and resolutions on [SUTRA](https://
 ## How it sends
 
 ```
-hourly     GitHub Actions  .github/workflows/daily-alert.yml
+hourly     GitHub Actions  .github/workflows/daily-alert.yml, started by .github/workflows/clock.yml
            (the first slot inside 01:00 UTC to 05:30 US/Eastern runs; the rest exit, see sutra/window.py)
              ├─ restore state/state.json from the `state` branch
              ├─ python -m sutra.daily   scan new IDs → keyword match → movement → Claude summaries → render

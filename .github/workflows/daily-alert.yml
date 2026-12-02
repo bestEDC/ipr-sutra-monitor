@@ -9,6 +9,10 @@
 # out from 2026-11-19 on. Now the gate job lets the first slot that lands inside the publish
 # window (01:00 UTC to 05:30 US/Eastern, see sutra/window.py) do the work; every other slot exits
 # in seconds. A day whose window passes with no run opens a "Daily alert MISSED" issue.
+#
+# The hourly cron did not fix it: in its first 24 h GitHub fired one slot, after the window had
+# closed. The slots are now started every hour by clock.yml, which does not use `schedule`. The
+# cron below stays as a second way in.
 name: Daily alert
 
 on:
@@ -33,6 +37,7 @@ jobs:
     permissions:
       contents: read
       issues: write     # missed-day alert
+      actions: write    # restart the clock
     outputs:
       go: ${{ steps.gate.outputs.go }}
     steps:
@@ -61,6 +66,23 @@ jobs:
           if [ "$n" = "0" ]; then
             gh issue create --repo "$REPO" --title "$title" \
               --body "No scheduled run started inside the publish window for $DAY (GitHub started every slot too late), so HubSpot had nothing new to mail. Nothing is lost: the next run inside a window sends it. To send now for the next 05:45 ET fetch: Actions → Daily alert → Run workflow with ignore_cutoff."
+          fi
+
+      # clock.yml is what starts these runs on time. If no tick is waiting, the chain has
+      # stopped: start it again from whatever run did happen.
+      - name: Keep the clock running
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          n=$(gh run list --repo "$REPO" --workflow clock.yml --limit 20 --json status \
+                --jq '[.[] | select(.status != "completed" and .status != "in_progress")] | length')
+          if [ "$n" = "0" ]; then
+            echo "::warning::No clock tick was waiting; starting the clock."
+            gh workflow run clock.yml --repo "$REPO" --ref main
+          else
+            echo "clock is running ($n tick waiting)"
           fi
 
   alert:
